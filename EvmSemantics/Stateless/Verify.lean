@@ -1120,11 +1120,11 @@ def execute (i : Input) : Except String Execution := do
     demand := grown
   throw s!"stateless: witness resolution did not settle in {maxPasses} passes"
 
-/-- Verify a block against its witness. See this module's header for the
-    stages; the returned `Report` carries the block hash a zkVM guest
-    would reveal. -/
-def verify (i : Input) : Except String Report := do
-  let e ← execute i
+/-- The checks that follow execution: that the witness proved everything
+    the block read, that the header's post-execution commitments hold, and
+    that the post-state root matches. Split from `execute` so a driver can
+    time or inspect the two halves separately. -/
+def finish (i : Input) (e : Execution) : Except String Report := do
   checkResolved e.pre i e.run.accounts e.run.slots
   checkHeaderPostExecution i e.run
   let root ← applyDiff e.witness e.pre e.run.map
@@ -1140,6 +1140,12 @@ def verify (i : Input) : Except String Report := do
            resolved := (e.demand.accounts.size, e.demand.slots.size),
            codeMissing := e.pre.codeMissing.size,
            txs := txGas e.run.receipts }
+
+/-- Verify a block against its witness. See this module's header for the
+    stages; the returned `Report` carries the block hash a zkVM guest
+    would reveal. -/
+def verify (i : Input) : Except String Report := do
+  finish i (← execute i)
 
 end Stateless
 end EvmSemantics

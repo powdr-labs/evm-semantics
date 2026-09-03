@@ -235,6 +235,17 @@ otherwise stay in the trie).
   `pass_full` / `pass_core` cases are still passes at a weaker tier
   and are allowed).
 
+> **What the tiers hide.** Because a state-root or balance mismatch
+> *downgrades* a test to a weaker pass tier instead of failing it, a
+> **pure gas-accounting bug is invisible to the `fail` count**: the
+> post-state's storage, nonce and code are all correct, only the balances
+> (and hence the root) are off by the mis-charged gas. Two such bugs were
+> found by the stateless block verifier rather than by this suite — a
+> missing EIP-7702 authorization refund and an unwarmed delegate — and
+> fixing them moved 366 `eip7702_set_code_tx` tests from `pass_core` to
+> `pass_root` (632 → 998 of 1100) while `fail` stayed 0 throughout. When
+> changing gas, watch the **tier distribution**, not just `fail`.
+
 ## CI regression checks
 CI runs every suite on each PR as a separate job with its own expected-failures
 list, gating discipline, and script pair (`<suite>_summary.sh`,

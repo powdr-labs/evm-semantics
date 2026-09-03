@@ -40,19 +40,31 @@ def verifyFile (path : String) (quiet : Bool) : IO UInt32 := do
   let buf ← IO.FS.readBinFile path
   unless quiet do
     IO.println s!"witness        : {path} ({buf.size} bytes)"
+  let t0 ← IO.monoMsNow
   match Stateless.decode buf with
   | .error e =>
     IO.eprintln s!"stateless: {e}"
     pure 1
   | .ok input =>
-    match Stateless.verify input with
+    let t1 ← IO.monoMsNow
+    match Stateless.execute input with
     | .error e =>
       IO.eprintln s!"VERIFICATION FAILED: {e}"
       pure 1
-    | .ok report =>
-      unless quiet do printReport report
-      IO.println s!"BLOCK_HASH=0x{Hex.bytesToHex report.blockHash}"
-      pure 0
+    | .ok exec =>
+      let t2 ← IO.monoMsNow
+      match Stateless.finish input exec with
+      | .error err =>
+        IO.eprintln s!"VERIFICATION FAILED: {err}"
+        pure 1
+      | .ok report =>
+        let t3 ← IO.monoMsNow
+        unless quiet do
+          printReport report
+          IO.println s!"timing         : decode {t1 - t0}ms, \
+execute {t2 - t1}ms, post-state {t3 - t2}ms"
+        IO.println s!"BLOCK_HASH=0x{Hex.bytesToHex report.blockHash}"
+        pure 0
 
 /-- Execute the block and print a per-transaction trace, skipping the
     consensus checks. -/

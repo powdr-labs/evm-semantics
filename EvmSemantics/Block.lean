@@ -72,9 +72,9 @@ def encLM (items : List (Option ByteArray)) : Option ByteArray := do
 -- EIP-4844 blob base fee
 ----------------------------------------------------------------------------
 
-/-- Spec-faithful EIP-4844 `fake_exponential(factor, numerator,
-    denominator)`, approximating `factor · e^(numerator / denominator)` by
-    the Taylor series with *factorial* denominators
+/-- The summation loop of EIP-4844's `fake_exponential`, approximating
+    `factor · e^(numerator / denominator)` by the Taylor series with
+    *factorial* denominators
     (`Σ factor·num^i / (denom^i · i!)`). The running term is `numAccum`,
     seeded at `factor·denominator` and updated
     `numAccum := numAccum · numerator / (denominator · i)` each step (so
@@ -87,13 +87,35 @@ def encLM (items : List (Option ByteArray)) : Option ByteArray := do
     `INSUFFICIENT_MAX_FEE_PER_BLOB_GAS` transaction through — a drift two
     separate audits of the test runners' duplicated copies flagged, which
     is why there is now exactly one copy and it lives here. -/
-partial def fakeExponential (factor numerator denominator : Nat) : Nat :=
-  let rec go (i output numAccum : Nat) (fuel : Nat) : Nat :=
-    if fuel = 0 ∨ numAccum = 0 then output
-    else
-      go (i + 1) (output + numAccum)
-        (numAccum * numerator / (denominator * i)) (fuel - 1)
-  (go 1 0 (factor * denominator) 100000) / denominator
+def fakeExponentialAux (numerator denominator i output numAccum fuel : Nat) :
+    Nat :=
+  if fuel = 0 ∨ numAccum = 0 then output
+  else
+    fakeExponentialAux numerator denominator (i + 1) (output + numAccum)
+      (numAccum * numerator / (denominator * i)) (fuel - 1)
+termination_by fuel
+decreasing_by omega
+
+/-- See `fakeExponentialAux` for the series; this is the entry point,
+    with the loop bound that terminates it. -/
+def fakeExponential (factor numerator denominator : Nat) : Nat :=
+  fakeExponentialAux numerator denominator 1 0 (factor * denominator) 100000
+    / denominator
+
+-- Compile-time regression pins for a drift two separate audits found in
+-- the test runners' (since removed) duplicated copies: a variant that
+-- multiplied the accumulator by `numerator` without folding in the
+-- `denominator · i` division returned 1 for `0x240000` excess blob gas at
+-- the Cancun update fraction, where the spec answer is 2 — understating
+-- the blob base fee enough to let an `INSUFFICIENT_MAX_FEE_PER_BLOB_GAS`
+-- transaction through. Zero excess must give the `MIN_BLOB_BASE_FEE` of 1.
+/-- info: 2 -/
+#guard_msgs in
+#eval fakeExponential 1 0x240000 3338477
+
+/-- info: 1 -/
+#guard_msgs in
+#eval fakeExponential 1 0 3338477
 
 ----------------------------------------------------------------------------
 -- Header
