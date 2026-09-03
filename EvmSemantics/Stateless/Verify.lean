@@ -30,7 +30,8 @@ The steps, in order:
    transactions in order, the end-of-block request system calls
    (EIP-7002, EIP-7251), then withdrawals.
 6. **Post-execution header checks.** Receipts root, logs bloom, total
-   gas used.
+   gas used, and the EIP-7685 requests hash (EIP-6110 deposits read out
+   of the receipts' logs, plus the two request system calls' output).
 7. **Post-state.** Apply the state diff to the witness tries, rehash, and
    compare with the block header's `stateRoot`.
 8. **Output.** `keccak(RLP(header))` — the block hash, which is what the
@@ -574,6 +575,68 @@ partial def resolveStep (w : Witness) (s : EVM.State) : EVM.State :=
     resolveStep w s
 
 ----------------------------------------------------------------------------
+-- EIP-7685 execution requests
+----------------------------------------------------------------------------
+
+/-- EIP-6110 deposit contract. -/
+def depositContractAddress : AccountAddress :=
+  AccountAddress.ofNat 0x00000000219ab540356cbb839cbe05303d7705fa
+
+/-- `DepositEvent`'s topic, i.e. `keccak256("DepositEvent(bytes,bytes,bytes,
+    bytes,bytes)")`. -/
+def depositEventTopic : ByteArray :=
+  Rlp.uint256ToBytes32 (UInt256.ofNat
+    0x649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5)
+
+/-- EIP-7685 request type bytes. -/
+def depositRequestType : UInt8 := 0x00
+
+/-- EIP-7002 withdrawal-request type byte. -/
+def withdrawalRequestType : UInt8 := 0x01
+
+/-- EIP-7251 consolidation-request type byte. -/
+def consolidationRequestType : UInt8 := 0x02
+
+/-- Extract an EIP-6110 deposit request from a `DepositEvent` log's data.
+
+    The log is ABI-encoded as five dynamic `bytes` fields, but every one
+    of them has a fixed length, so the payload's layout is constant: the
+    validator public key at 192, the withdrawal credentials at 288, the
+    amount at 352, the signature at 416 and the deposit index at 544. The
+    request is their concatenation — the flat 192-byte encoding EIP-6110
+    defines. -/
+def depositRequestOfLog (data : ByteArray) : Except String ByteArray := do
+  if data.size < 576 then
+    throw s!"stateless: deposit log data is {data.size} bytes, expected 576"
+  pure (data.extract 192 240 ++ data.extract 288 320 ++ data.extract 352 360
+        ++ data.extract 416 512 ++ data.extract 544 552)
+
+/-- Every deposit request the block's receipts log, in order. -/
+def depositRequests (receipts : Array Block.Receipt) :
+    Except String ByteArray := do
+  let mut out := ByteArray.empty
+  for r in receipts do
+    for l in r.logs do
+      if l.address.toList = (Rlp.addressBytes depositContractAddress).toList ∧
+         l.topics.size > 0 ∧ l.topics[0]!.toList = depositEventTopic.toList then
+        out := out ++ (← depositRequestOfLog l.data)
+  pure out
+
+/-- EIP-7685 `requests_hash`: `sha256` over the `sha256` of each non-empty
+    request list, in type order. A list whose only content would be its
+    type byte contributes nothing, so a block with no requests at all
+    hashes the empty string. -/
+def requestsHash (deposits withdrawals consolidations : ByteArray) :
+    ByteArray :=
+  let one (ty : UInt8) (body : ByteArray) : ByteArray :=
+    if body.size = 0 then ByteArray.empty
+    else Crypto.Sha256.hash (ByteArray.mk #[ty] ++ body)
+  Crypto.Sha256.hash
+    (one depositRequestType deposits
+      ++ one withdrawalRequestType withdrawals
+      ++ one consolidationRequestType consolidations)
+
+----------------------------------------------------------------------------
 -- Execution
 ----------------------------------------------------------------------------
 
@@ -591,6 +654,10 @@ structure BlockRun where
   accounts : List AccountAddress
   /-- Every storage slot the run accessed. -/
   slots : List (AccountAddress × UInt256)
+  /-- EIP-7002 withdrawal requests, as the system call returned them. -/
+  withdrawalRequests : ByteArray
+  /-- EIP-7251 consolidation requests, as the system call returned them. -/
+  consolidationRequests : ByteArray
   deriving Inhabited
 
 /-- Build the EVM's view of the block header. `blockHash` answers
@@ -738,13 +805,17 @@ def runBlock (w : Witness) (i : Input) (senders : Array AccountAddress)
           if succeeded then res.finalSubstate.logSeries.map Block.Log.ofEntry
           else #[] }
   -- End-of-block request system calls (Prague+).
+  let mut withdrawalRequests := ByteArray.empty
+  let mut consolidationRequests := ByteArray.empty
   if fork ≥ .Prague then
-    let (m1, _, as1, ks1) :=
+    let (m1, out1, as1, ks1) :=
       systemCall w m header fork withdrawalRequestAddress ByteArray.empty
     m := m1; accounts := as1 ++ accounts; slots := ks1 ++ slots
-    let (m2, _, as2, ks2) :=
+    withdrawalRequests := out1
+    let (m2, out2, as2, ks2) :=
       systemCall w m header fork consolidationRequestAddress ByteArray.empty
     m := m2; accounts := as2 ++ accounts; slots := ks2 ++ slots
+    consolidationRequests := out2
   -- Withdrawals (EIP-4895): credit `amount` Gwei to each recipient.
   match i.withdrawals with
   | some ws =>
@@ -758,7 +829,8 @@ def runBlock (w : Witness) (i : Input) (senders : Array AccountAddress)
   | none => pure ()
   -- The pre-Merge block subsidy (zero from Paris onwards).
   m := Tx.applyBlockReward m header.coinbase fork
-  pure { map := m, receipts, gasUsed := cumulative, accounts, slots }
+  pure { map := m, receipts, gasUsed := cumulative, accounts, slots,
+         withdrawalRequests, consolidationRequests }
 
 ----------------------------------------------------------------------------
 -- The post-state
@@ -942,6 +1014,19 @@ def checkHeaderPostExecution (i : Input) (run : BlockRun) :
     (ByteArray.mk (Array.replicate 256 0))
   if bloom.toList ≠ h.logsBloom.toList then
     throw "stateless: logs bloom mismatch"
+  -- EIP-7685: the header commits to the block's execution requests —
+  -- EIP-6110 deposits (read out of the receipts' logs), EIP-7002
+  -- withdrawal requests and EIP-7251 consolidation requests (returned by
+  -- their end-of-block system calls).
+  match h.requestsHash with
+  | none => pure ()
+  | some expected =>
+    let deposits ← depositRequests run.receipts
+    let computed := requestsHash deposits run.withdrawalRequests
+      run.consolidationRequests
+    if computed.toList ≠ expected.toList then
+      throw s!"stateless: requests hash mismatch (computed \
+               {Hex.bytesToHex computed})"
 
 ----------------------------------------------------------------------------
 -- The driver

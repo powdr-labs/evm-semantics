@@ -721,9 +721,11 @@ modules for that reason:
   with the RLP encodings that define the block hash and the four roots a block
   commits to, plus EIP-155/2718/7702 signing payloads and sender recovery.
 - **`Stateless/Verify.lean`** — the state transition itself: pre-state and
-  ancestor-chain verification, the pre- and post-execution header checks, the
-  block-level system calls (EIP-4788, EIP-2935, EIP-7002, EIP-7251),
-  withdrawals, and the post-state diff applied back to the tries.
+  ancestor-chain verification, the block-level system calls (EIP-4788,
+  EIP-2935, EIP-7002, EIP-7251), withdrawals, the post-state diff applied back
+  to the tries, and every commitment the header makes about execution —
+  transactions root, ommers hash, withdrawals root, blob gas, gas used,
+  receipts root, logs bloom, the EIP-7685 requests hash and the state root.
 
 ### Resolving a witness with no key preimages
 
