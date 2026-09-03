@@ -145,3 +145,9 @@ root = "tests.MptSmoke"
 [[lean_exe]]
 name = "stateless"
 root = "Stateless"
+
+# Differential test of the partial (witness) trie against the full-trie
+# root builder — the two share no code, so agreeing on a root is evidence.
+[[lean_exe]]
+name = "witnesstrietests"
+root = "tests.WitnessTrieTest"

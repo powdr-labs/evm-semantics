@@ -1,70 +1,91 @@
-import EvmSemantics.Stateless.Input
+import EvmSemantics.Stateless.Verify
 import EvmSemantics.Data.Hex
-import EvmSemantics.Data.WitnessTrie
-import EvmSemantics.Data.RlpDecode
+
+/-!
+`stateless` — the stateless block verifier's command line.
+
+Same shape as openvm-eth's zkVM guest (`bin/stateless-guest`): read one
+`StatelessExecutorInput`, verify the state transition it witnesses, and
+emit the block hash. The guest reads its input from a zkVM hint stream
+and reveals the hash as its public output; this binary reads a file and
+prints it, so the two can be run against the same witness and diffed.
+
+```
+stateless <witness-file> [--quiet] [--trace]
+```
+
+Exit status is `0` when the block verifies, `1` when it does not, and `2`
+on a usage error. `BLOCK_HASH=0x…` is printed on success, preceded by a
+short report unless `--quiet` is given.
+
+`--trace` executes the block and prints a per-transaction summary
+(status, gas, log count) plus what the witness resolution had to do,
+*without* the consensus checks — the way to see how far a block gets when
+verification rejects it.
+-/
 
 open EvmSemantics
 
-/-- Temporary stage-1 driver: decode a witness and report the header,
-    block hash and transaction root. -/
-def main (args : List String) : IO UInt32 := do
-  match args with
-  | [path] =>
-    let buf ← IO.FS.readBinFile path
-    IO.println s!"input: {buf.size} bytes"
-    match Stateless.decode buf with
-    | .error e => IO.println s!"decode error: {e}"; pure 1
-    | .ok i =>
-      let h := i.header
-      IO.println s!"block number  : {h.number}"
-      IO.println s!"gas used/limit: {h.gasUsed} / {h.gasLimit}"
-      IO.println s!"txs           : {i.transactions.size}"
-      IO.println s!"withdrawals   : {(i.withdrawals.map (·.size)).getD 0}"
-      IO.println s!"ancestors     : {i.ancestorHeaders.size}"
-      IO.println s!"state nodes   : {i.parentState.stateTrie.1}"
-      IO.println s!"storage tries : {i.parentState.storageTries.size}"
-      IO.println s!"bytecodes     : {i.bytecodes.size}"
-      match h.hash with
-      | none => IO.println "block hash: <encode failed>"
-      | some bh => IO.println s!"block hash    : {EvmSemantics.Hex.bytesToHex bh}"
-      match Block.transactionsRoot i.transactions with
-      | none => IO.println "tx root: <encode failed>"
-      | some tr =>
-        IO.println s!"tx root       : {EvmSemantics.Hex.bytesToHex tr}"
-        IO.println s!"tx root expect: {EvmSemantics.Hex.bytesToHex h.transactionsRoot}"
-        IO.println s!"tx root match : {tr.toList == h.transactionsRoot.toList}"
-      let (n, sb) := i.parentState.stateTrie
-      match WitnessTrie.decode sb with
-      | .error e => IO.println s!"state trie decode error: {e}"; return 1
-      | .ok t =>
-        IO.println s!"state nodes   : decoded {t.nodes.size} (expected {n})"
-        let rh := WitnessTrie.rootHash t
-        IO.println s!"state root    : {EvmSemantics.Hex.bytesToHex rh}"
-        let exp := i.parentHeader.stateRoot
-        IO.println s!"state root exp: {EvmSemantics.Hex.bytesToHex exp}"
-        IO.println s!"state root ok : {rh.toList == exp.toList}"
-        let mut bad := 0
-        let mut slots := 0
-        for (ha, cnt, sbytes) in i.parentState.storageTries do
-          let _ := cnt
-          match WitnessTrie.decode sbytes with
-          | .error e => IO.println s!"storage trie decode error: {e}"; bad := bad + 1
-          | .ok st =>
-            slots := slots + (WitnessTrie.leaves st).size
-            match WitnessTrie.lookup t ha with
-            | .error e => IO.println s!"account lookup error: {e}"; bad := bad + 1
-            | .ok acc =>
-              let expRoot :=
-                match acc with
-                | none => WitnessTrie.emptyRoot
-                | some raw =>
-                  match EvmSemantics.Rlp.decode raw with
-                  | some (EvmSemantics.Rlp.Item.list [_, _, EvmSemantics.Rlp.Item.bytes sr, _]) => sr
-                  | _ => ByteArray.empty
-              if (WitnessTrie.rootHash st).toList != expRoot.toList then
-                bad := bad + 1
-        IO.println s!"storage roots : {i.parentState.storageTries.size - bad} ok, {bad} bad"
-        IO.println s!"resolved slots: {slots}"
-        IO.println s!"account leaves: {(WitnessTrie.leaves t).size}"
+/-- Print the verification report. -/
+def printReport (r : Stateless.Report) : IO Unit := do
+  IO.println s!"block          : {r.number}"
+  IO.println s!"gas used       : {r.gasUsed}"
+  IO.println s!"resolution     : {r.passes} pass(es), \
+{r.resolved.1} accounts / {r.resolved.2} storage slots"
+  if r.codeMissing > 0 then
+    IO.println s!"code not shipped for {r.codeMissing} resolved account(s)"
+
+/-- Verify the witness at `path`. -/
+def verifyFile (path : String) (quiet : Bool) : IO UInt32 := do
+  let buf ← IO.FS.readBinFile path
+  unless quiet do
+    IO.println s!"witness        : {path} ({buf.size} bytes)"
+  match Stateless.decode buf with
+  | .error e =>
+    IO.eprintln s!"stateless: {e}"
+    pure 1
+  | .ok input =>
+    match Stateless.verify input with
+    | .error e =>
+      IO.eprintln s!"VERIFICATION FAILED: {e}"
+      pure 1
+    | .ok report =>
+      unless quiet do printReport report
+      IO.println s!"BLOCK_HASH=0x{Hex.bytesToHex report.blockHash}"
       pure 0
-  | _ => IO.println "usage: stateless <witness-file>"; pure 2
+
+/-- Execute the block and print a per-transaction trace, skipping the
+    consensus checks. -/
+def traceFile (path : String) : IO UInt32 := do
+  let buf ← IO.FS.readBinFile path
+  match Stateless.decode buf with
+  | .error e => IO.eprintln s!"stateless: {e}"; pure 1
+  | .ok input =>
+    match Stateless.execute input with
+    | .error e => IO.eprintln s!"EXECUTION FAILED: {e}"; pure 1
+    | .ok e =>
+      IO.println s!"passes {e.passes}  gasUsed {e.run.gasUsed} \
+(header {input.header.gasUsed})"
+      let mut prev := 0
+      for idx in [0:e.run.receipts.size] do
+        let r := e.run.receipts[idx]!
+        let t := input.transactions[idx]!
+        IO.println s!"tx {idx}: type {t.txType} status {r.status} \
+gas {r.cumulativeGasUsed - prev} limit {t.gasLimit} logs {r.logs.size}"
+        prev := r.cumulativeGasUsed
+      IO.println s!"resolved {e.demand.accounts.size} accounts, \
+{e.demand.slots.size} slots; unproven: {e.pre.unresolvedAccounts.size} \
+accounts, {e.pre.unresolvedSlots.size} slots; \
+{e.pre.codeMissing.size} account(s) without code"
+      pure 0
+
+/-- Entry point. -/
+def main (args : List String) : IO UInt32 := do
+  let flags := args.filter (fun a => a.startsWith "--")
+  match args.filter (fun a => !a.startsWith "--") with
+  | [path] =>
+    if flags.contains "--trace" then traceFile path
+    else verifyFile path (flags.contains "--quiet")
+  | _ =>
+    IO.eprintln "usage: stateless <witness-file> [--quiet] [--trace]"
+    pure 2

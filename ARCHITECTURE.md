@@ -687,3 +687,76 @@ against `stepF` via its `run` fuel loop (cap `2_000_000`):
 CI runs the full suite non-gating against
 `.github/vmtests-expected-failures.txt`. See `VMTESTS.md` for results, gas-mode
 details, and the known evaluator gaps the suite surfaces.
+
+## The stateless block verifier
+
+`stateless` (`Stateless.lean` → `EvmSemantics/Stateless/`) is a second kind of
+driver: not a conformance harness over fixtures, but a *block verifier* that
+consumes the same witness openvm-eth's zkVM guest does — a mainnet block, the
+ancestor headers, the partial state and storage tries, and the touched
+accounts' bytecodes — and reproduces the block hash.
+
+```
+witness file ──▶ Stateless.Input.decode      (bincode wire format)
+             ──▶ WitnessTrie.decode          (partial MPT + root check)
+             ──▶ Block.Tx.sender             (ECDSA recovery per tx)
+             ──▶ Tx.execute per transaction  (the semantics proper)
+             ──▶ WitnessTrie.insert/delete   (post-state root)
+             ──▶ Block.Header.hash           (the verifier's output)
+```
+
+Three pieces are new machinery rather than harness glue, and are library
+modules for that reason:
+
+- **`Data/WitnessTrie.lean`** — the *partial* trie. `Data/Mpt.lean` builds a
+  trie from a complete key→value list, which is right for the transactions,
+  receipts and withdrawals roots but cannot represent a state trie whose
+  untouched subtries are only known by hash. `WitnessTrie` adds the `digest`
+  node, openvm-eth's pre-order node-stream decoder (each node's reference
+  checked against the one its parent embedded), incremental insert/delete, and
+  a per-node reference cache so the post-block rehash only touches changed
+  paths. `witnesstrietests` differentially tests it against `Data/Mpt.lean`.
+- **`Block.lean`** — the consensus block layer: the full header, the five
+  EIP-2718 transaction envelopes, withdrawals, receipts and the logs bloom,
+  with the RLP encodings that define the block hash and the four roots a block
+  commits to, plus EIP-155/2718/7702 signing payloads and sender recovery.
+- **`Stateless/Verify.lean`** — the state transition itself: pre-state and
+  ancestor-chain verification, the pre- and post-execution header checks, the
+  block-level system calls (EIP-4788, EIP-2935, EIP-7002, EIP-7251),
+  withdrawals, and the post-state diff applied back to the tries.
+
+### Resolving a witness with no key preimages
+
+The one structural mismatch with the rest of the codebase: a witness keys
+state by `keccak256(address)` and `keccak256(slot)` and carries no preimages —
+openvm-eth's guest never needs them because it hashes the address it is
+already holding at each read. `AccountMap` is a *total map from
+`AccountAddress`*, so it has to be populated before execution starts, and the
+hashes cannot be inverted to enumerate what to populate it with.
+
+`Tx.run` therefore takes an optional `resolve : State → State` hook (`id` for
+every other driver), applied before each step. The verifier passes a resolver
+that fills in exactly what the next step is about to read, determined two ways:
+
+- **Structurally**, from the opcode and the stack — the address operand of
+  `BALANCE`/`EXTCODE*`/the call family/`SELFDESTRUCT`, the slot operand of
+  `SLOAD`/`SSTORE`. This is what makes it correct rather than usually-right: a
+  `CALL` whose target is unresolved is charged the 25000-gas `G_newaccount`
+  surcharge it does not owe, runs out of gas *while computing its own cost*,
+  and never reaches the point where it would record the address it wanted.
+- **By trial-stepping** — run `stepF`, look at what the step warmed (EIP-2929
+  prices reads by warmth, so the bookkeeping is already there), resolve
+  anything missing and repeat, since a resolved value can change which address
+  the step goes on to touch. The trial is discarded; `Tx.run` performs the real
+  step.
+
+Reads outside the step loop are seeded instead: senders, recipients, the fee
+recipient, withdrawal addresses, the system contracts, and — because a
+delegated recipient enters its frame from `buildInitState` rather than from a
+step — the EIP-7702 delegate of any resolved account.
+
+What the witness fails to prove is reported rather than read as zero, with one
+deliberate exception: entries that are pre-warmed *without being read* (the
+precompiles, `SYSTEM_ADDRESS`, and a transaction's own EIP-2930 access list)
+are exempt, because warmth does not imply a read and a host has no reason to
+prove them. The post-state root check backstops all of it.

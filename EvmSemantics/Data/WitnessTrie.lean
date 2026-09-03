@@ -251,6 +251,43 @@ partial def getPath (t : Trie) (id : Nat) (k : Nibbles) :
 def lookup (t : Trie) (key : ByteArray) : Except String (Option ByteArray) :=
   getPath t t.root (toNibbles key)
 
+/-- The three outcomes of resolving a key against a *partial* trie. The
+    middle one is a genuine proof of absence; the last one means the
+    witness says nothing either way. -/
+inductive Found where
+  /-- The trie binds the key to `v`. -/
+  | value (v : ByteArray)
+  /-- The trie proves the key is unbound. -/
+  | absent
+  /-- The path ran into an unresolved subtrie with this digest. -/
+  | unresolved (digest : ByteArray)
+  deriving Inhabited
+
+/-- Resolve a nibble path, distinguishing "proved absent" from "not
+    proved either way" instead of failing on the latter. -/
+partial def probePath (t : Trie) (id : Nat) (k : Nibbles) : Found :=
+  match node t id with
+  | .null => .absent
+  | .digest d => .unresolved d
+  | .leaf path value =>
+    if fromCompact path == k then .value value else .absent
+  | .ext path child =>
+    let p := fromCompact path
+    if isPrefix p k then probePath t child (k.extract p.size k.size)
+    else .absent
+  | .branch children =>
+    if k.isEmpty then .absent
+    else
+      let c := children[k[0]!.toNat]!
+      if c = 0 then .absent else probePath t c (k.extract 1 k.size)
+
+/-- Resolve `key`, distinguishing absence from non-proof. Callers that
+    are *speculating* (asking about a key the block may never touch) use
+    this and tolerate `unresolved`; callers serving a read the execution
+    actually performed must treat `unresolved` as a witness defect. -/
+def probe (t : Trie) (key : ByteArray) : Found :=
+  probePath t t.root (toNibbles key)
+
 ----------------------------------------------------------------------------
 -- Insertion
 ----------------------------------------------------------------------------
@@ -330,10 +367,21 @@ partial def insertPath (id : Nat) (k : Nibbles) (value : ByteArray) :
         pure sub
   pure changed
 
-/-- Insert `key ↦ value`. -/
+/-- Insert `key ↦ value`.
+
+    The empty trie is the one case the recursive walk cannot handle in
+    place: its root *is* node `0`, and node `0` is also what a branch's
+    child slot holds to mean "no child", so overwriting it with the new
+    leaf would make every later absent child alias the root. Allocate a
+    fresh node instead and re-point the root at it, leaving node `0`
+    null for the life of the trie. -/
 def insert (key value : ByteArray) : TrieM Bool := do
   let t ← get
-  insertPath t.root (toNibbles key) value
+  if t.root = 0 then
+    let id ← addNode (.leaf (toCompact (toNibbles key) true) value) none
+    modify (fun t' => { t' with root := id })
+    pure true
+  else insertPath t.root (toNibbles key) value
 
 ----------------------------------------------------------------------------
 -- Deletion

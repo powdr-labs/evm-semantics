@@ -69,6 +69,33 @@ def encLM (items : List (Option ByteArray)) : Option ByteArray := do
   encL (← items.mapM id)
 
 ----------------------------------------------------------------------------
+-- EIP-4844 blob base fee
+----------------------------------------------------------------------------
+
+/-- Spec-faithful EIP-4844 `fake_exponential(factor, numerator,
+    denominator)`, approximating `factor · e^(numerator / denominator)` by
+    the Taylor series with *factorial* denominators
+    (`Σ factor·num^i / (denom^i · i!)`). The running term is `numAccum`,
+    seeded at `factor·denominator` and updated
+    `numAccum := numAccum · numerator / (denominator · i)` each step (so
+    the `i!` accumulates), summed until it underflows to `0`; the total is
+    then divided by `denominator`.
+
+    A plain `num^i` polynomial (without the `/i!`) truncates after the
+    first term for any `numerator < denominator`, understating the blob
+    base fee (`0x240000` excess must give fee `2`, not `1`) and letting an
+    `INSUFFICIENT_MAX_FEE_PER_BLOB_GAS` transaction through — a drift two
+    separate audits of the test runners' duplicated copies flagged, which
+    is why there is now exactly one copy and it lives here. -/
+partial def fakeExponential (factor numerator denominator : Nat) : Nat :=
+  let rec go (i output numAccum : Nat) (fuel : Nat) : Nat :=
+    if fuel = 0 ∨ numAccum = 0 then output
+    else
+      go (i + 1) (output + numAccum)
+        (numAccum * numerator / (denominator * i)) (fuel - 1)
+  (go 1 0 (factor * denominator) 100000) / denominator
+
+----------------------------------------------------------------------------
 -- Header
 ----------------------------------------------------------------------------
 
@@ -364,7 +391,7 @@ def sender (t : Tx) : Option ByteArray := do
 /-- Recover an EIP-7702 authority address from its authorization
     signature. The signed payload is `MAGIC(0x05) || RLP([chainId,
     address, nonce])`. -/
-def AuthItem.authority (a : AuthItem) : Option ByteArray := do
+def authorityOf (a : AuthItem) : Option ByteArray := do
   let body ← encLM [encN a.chainId, encB a.address, encN a.nonce]
   let h := bytesToBigEndianNat (keccak (ByteArray.mk #[0x05] ++ body))
   let padded ← Crypto.Ecrecover.recoverAddress h (27 + a.yParity) a.r a.s

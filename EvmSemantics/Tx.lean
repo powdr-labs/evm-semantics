@@ -236,10 +236,30 @@ def maxTransactionGas : Nat := 16777216
     and OOG flow through the exact same path: `halt` is set, the next
     iteration's `stepF` resumes the caller via `resumeByHalt`, and the
     loop exits via `isDone` when the top frame is done. -/
-partial def run (s : State) (fuel : Nat) : Except ExecutionException State :=
+partial def run (s : State) (fuel : Nat)
+    (resolve : State → State := id) : Except ExecutionException State :=
   if fuel = 0 then .error .OutOfFuel
   else if s.isDone then .ok s
-  else run (stepF s) (fuel - 1)
+  else run (stepF (resolve s)) (fuel - 1) resolve
+
+/-- `run` applies `resolve` to the state before every step. It is the
+    identity for every ordinary driver — the world is complete before
+    execution starts, so there is nothing to resolve.
+
+    A *stateless* driver is the exception: it holds a witness keyed by
+    `keccak256(address)` and `keccak256(slot)` with no preimages, so it
+    cannot populate the world up front (it cannot enumerate the addresses
+    the hashes belong to). Instead it passes a `resolve` that fills in,
+    just before each step, whatever that step is about to read — which it
+    determines by *trial-stepping* and inspecting the EIP-2929 accessed
+    sets the trial produced. See `EvmSemantics.Stateless.Verify`.
+
+    Threading it through the loop rather than resolving inside `stepF`
+    keeps the semantics itself untouched: `resolve` only ever *adds*
+    entries that already held those values in the pre-state, so the step
+    relation sees an ordinary world. -/
+theorem run_resolve_id (s : State) (fuel : Nat) :
+    run s fuel id = run s fuel := rfl
 
 /-- Compute the target address for a transaction: the explicit `to` for a
     call tx, or the YP `keccak256(rlp [sender, sender_nonce])` derivation
@@ -379,6 +399,28 @@ structure ExecResult where
   finalAccounts : AccountMap
   /-- How the transaction terminated. See `ExecOutcome`. -/
   outcome       : ExecOutcome
+  /-- Gas the transaction consumed: `gasLimit` minus whatever was
+      refunded to the sender. This is the figure a receipt's
+      `cumulativeGasUsed` accumulates and the block header's `gasUsed`
+      totals, so a block verifier needs it; the state-test runners
+      compare post-states instead and ignore it. `0` for a transaction
+      that was *rejected* rather than executed (`rejected := true`),
+      which consumes nothing because it never entered the block. -/
+  gasUsed       : Nat := 0
+  /-- The substate the top-level frame ended with — its log series (what
+      the receipts root and logs bloom commit to) and its EIP-2929
+      accessed-account / accessed-slot sets (which record every piece of
+      state the transaction actually read, and so tell a *stateless*
+      verifier which witness entries the execution depended on).
+      `Substate.empty` when the transaction never ran. -/
+  finalSubstate : Substate := Substate.empty
+  /-- Whether the transaction was rejected by the YP §6.2 validity gates
+      *before* execution (bad nonce, unaffordable, intrinsic gas below
+      the floor, …) rather than executed. Such a transaction leaves the
+      world untouched and cannot appear in a valid block, so a block
+      verifier must treat this as a consensus failure — a distinction
+      `outcome := .exceptional` alone does not draw. -/
+  rejected      : Bool := false
   deriving Inhabited
 
 /-- Pre-London (Frontier..Berlin) refund cap is `gasUsed / 2`;
@@ -543,7 +585,8 @@ def failPostState (preMap : AccountMap) (sender coinbase : AccountAddress)
     bound was hit, which always indicates an evaluator bug. -/
 def execute (preMap : AccountMap) (header : BlockHeader)
     (tx : Transaction) (fork : Fork) (fuel : Nat)
-    (blobVersionedHashes : Array UInt256 := #[]) (applyReward : Bool := true) :
+    (blobVersionedHashes : Array UInt256 := #[]) (applyReward : Bool := true)
+    (resolve : State → State := id) :
     ExecResult :=
   let s0       := buildInitState preMap header tx fork blobVersionedHashes
   let coinbase := header.coinbase
@@ -576,10 +619,14 @@ def execute (preMap : AccountMap) (header : BlockHeader)
   -- Tx-rollback post-state used by collision, exception, deploy-
   -- rejected, and (after we re-enter the inner loop) every other
   -- "no state changes, all gas to coinbase" arm.
-  let rollback : ExecResult :=
+  let rollbackWith (sub : Substate) : ExecResult :=
     { finalAccounts := withReward (withAuths (failPostState preMap tx.sender coinbase
                                      tx.gasLimit gasPrice baseFee fork blobFee)),
-      outcome := .exceptional }
+      outcome := .exceptional,
+      -- An exceptional halt forfeits the whole gas limit (YP §6.3).
+      gasUsed := tx.gasLimit,
+      finalSubstate := sub }
+  let rollback : ExecResult := rollbackWith Substate.empty
   -- Address-collision check for create tx: per YP, a target with code
   -- or non-zero nonce makes the create fail before any code runs.
   let preExisting := preMap newAddr
@@ -593,7 +640,7 @@ def execute (preMap : AccountMap) (header : BlockHeader)
   -- Nonce match (Frontier+): `T_n = σ[T_s]_n`. Fixtures:
   -- NONCE_MISMATCH_TOO_LOW / NONCE_MISMATCH_TOO_HIGH.
   if tx.nonce.toNat ≠ senderAcc.nonce.toNat then
-    { finalAccounts := preMap, outcome := .exceptional }
+    { finalAccounts := preMap, outcome := .exceptional, rejected := true }
   -- Intrinsic gas ≤ gasLimit. Without this gate the `gasAvailable :=
   -- gasLimit - g₀` computation would underflow in `Nat` to `0` and the
   -- tx would run as though it had no gas budget (fixtures:
@@ -604,34 +651,34 @@ def execute (preMap : AccountMap) (header : BlockHeader)
   -- `dataFloorGas = 0`, so this reduces to `gasLimit < intrinsicGas`.
   else if tx.gasLimit < Nat.max (txIntrinsicGas fork tx)
                                 (dataFloorGas fork tx.data) then
-    { finalAccounts := preMap, outcome := .exceptional }
+    { finalAccounts := preMap, outcome := .exceptional, rejected := true }
   -- EIP-3860 (Shanghai+): a contract-creating tx whose init code
   -- exceeds `MAX_INITCODE_SIZE = 49152` bytes is invalid before the
   -- intrinsic-gas charge has been applied. Fixture:
   -- INITCODE_SIZE_EXCEEDED.
   else if tx.isCreate ∧ fork ≥ .Shanghai ∧
           tx.data.size > Gas.maxInitCodeSize then
-    { finalAccounts := preMap, outcome := .exceptional }
+    { finalAccounts := preMap, outcome := .exceptional, rejected := true }
   -- EIP-7825 (Osaka+): a transaction may not request more than
   -- `2^24 = 16_777_216` gas. Fixture: TX_GASLIMIT_ABOVE_CAP.
   else if fork ≥ .Osaka ∧ tx.gasLimit > maxTransactionGas then
-    { finalAccounts := preMap, outcome := .exceptional }
+    { finalAccounts := preMap, outcome := .exceptional, rejected := true }
   -- EIP-3607 (London+): reject any transaction whose sender has non-empty
   -- code. In principle only reachable via a private-key collision, but
   -- fixtures do drive it directly. EIP-7702 carve-out: a sender whose code is
   -- a delegation designator is still an EOA and may originate transactions.
   else if fork ≥ .London ∧ senderAcc.code.size > 0
           ∧ (delegationTarget senderAcc.code).isNone then
-    { finalAccounts := preMap, outcome := .exceptional }
+    { finalAccounts := preMap, outcome := .exceptional, rejected := true }
   -- EIP-2681: a sender already at the nonce ceiling (2^64-1) cannot have
   -- its nonce incremented, so the transaction is invalid.
   else if Account.maxNonce ≤ senderAcc.nonce.toNat then
-    { finalAccounts := preMap, outcome := .exceptional }
+    { finalAccounts := preMap, outcome := .exceptional, rejected := true }
   -- EIP-1559 (London+): the transaction's fee cap must cover the block
   -- base fee. For a legacy / type-1 tx `gasPrice` *is* the fee cap, so
   -- the check is `gasPrice ≥ baseFee`. Fixture: INSUFFICIENT_MAX_FEE_PER_GAS.
   else if fork ≥ .London ∧ tx.gasPrice < header.baseFeePerGas then
-    { finalAccounts := preMap, outcome := .exceptional }
+    { finalAccounts := preMap, outcome := .exceptional, rejected := true }
   -- EIP-4844 (Cancun+) blob-tx validity: a tx carrying versioned hashes must
   -- target an account (no create), stay within the per-tx blob cap, and its
   -- blob-fee cap must cover the block blob base fee. Fixtures: TYPE_3_TX_*.
@@ -639,7 +686,7 @@ def execute (preMap : AccountMap) (header : BlockHeader)
           (tx.isCreate
            ∨ blobVersionedHashes.size > maxBlobsPerTx fork
            ∨ tx.maxFeePerBlobGas < header.blobBaseFee) then
-    { finalAccounts := preMap, outcome := .exceptional }
+    { finalAccounts := preMap, outcome := .exceptional, rejected := true }
   -- Upfront affordability: sender must afford the upfront gas charge
   -- `T_g · T_p`, the transferred value `T_v`, and (for a blob tx) the blob
   -- fee `blob_gas_used · blob_base_fee`. Fixtures: INSUFFICIENT_ACCOUNT_FUNDS
@@ -647,7 +694,7 @@ def execute (preMap : AccountMap) (header : BlockHeader)
   -- and any product ≥ 2²⁵⁶ trivially exceeds a 256-bit balance).
   else if tx.gasLimit * gasPrice + tx.value.toNat + blobFee >
            senderAcc.balance.toNat then
-    { finalAccounts := preMap, outcome := .exceptional }
+    { finalAccounts := preMap, outcome := .exceptional, rejected := true }
   else if collide then rollback
   else
     -- Tx-level precompile dispatch is *not* a special case here: a tx
@@ -656,7 +703,7 @@ def execute (preMap : AccountMap) (header : BlockHeader)
     -- precompile arm at the top of `stepFE` fires on the very first
     -- step. The resulting halted (top-level) frame then exits the
     -- `run` loop via `isDone`.
-    match run s0 fuel with
+    match run s0 fuel resolve with
     | .error .OutOfFuel =>
       { finalAccounts := preMap, outcome := .fuelExhausted }
     | .error _ =>
@@ -696,14 +743,15 @@ def execute (preMap : AccountMap) (header : BlockHeader)
       --    Dragon; EIP-3541 reserved-prefix from London) decide
       --    whether the deploy commits or the whole tx rolls back.
       match sf.halt with
-      | .Exception _ => rollback
+      | .Exception _ => rollbackWith sf.substate
       | .Reverted =>
         -- EIP-7623: a reverted tx still paid for its calldata, so its `gasUsed`
         -- is floored too — cap the unspent-gas refund at `gasLimit - floor`.
         let refunded := applyDataFloor fork tx.gasLimit sf.gasAvailable tx.data
         let map := failPostStateRefunded preMap tx.sender coinbase
                      tx.gasLimit refunded gasPrice baseFee fork blobFee
-        { finalAccounts := withReward (withAuths map), outcome := .exceptional }
+        { finalAccounts := withReward (withAuths map), outcome := .exceptional,
+          gasUsed := tx.gasLimit - refunded, finalSubstate := sf.substate }
       | _ =>
         -- YP §6.1 end-of-tx cleanup: zero out every account that
         -- `SELFDESTRUCT`ed in this tx. The post-EIP-161 empty-account
@@ -739,18 +787,20 @@ def execute (preMap : AccountMap) (header : BlockHeader)
                                    sf.substate.refundBalance.toNat fork) tx.data
             let map' := applyTxGasAccounting mapWithCode tx.sender coinbase
                           tx.gasLimit gasRefunded gasPrice baseFee fork
-            { finalAccounts := withReward map', outcome := .success }
+            { finalAccounts := withReward map', outcome := .success,
+              gasUsed := tx.gasLimit - gasRefunded, finalSubstate := sf.substate }
           else
             -- Deploy rejected by EIP-3541, EIP-170, or deposit-gas
             -- OOG: rollback the whole tx per YP.
-            rollback
+            rollbackWith sf.substate
         else
           let gasRefunded := applyDataFloor fork tx.gasLimit
                                (refundedGasOnSuccess tx.gasLimit sf.gasAvailable
                                  sf.substate.refundBalance.toNat fork) tx.data
           let map' := applyTxGasAccounting cleaned tx.sender coinbase
                         tx.gasLimit gasRefunded gasPrice baseFee fork
-          { finalAccounts := withReward map', outcome := .success }
+          { finalAccounts := withReward map', outcome := .success,
+            gasUsed := tx.gasLimit - gasRefunded, finalSubstate := sf.substate }
 
 end Tx
 end EvmSemantics
