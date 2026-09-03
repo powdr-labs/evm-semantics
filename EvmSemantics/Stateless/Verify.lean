@@ -894,7 +894,17 @@ def updateStorage (w : Witness) (a : AccountAddress) (ta : Option TrieAccount)
     from Spurious Dragon onwards no empty account may remain, and an
     account that was already absent compares equal to empty here and so is
     left alone. An account whose code the witness never shipped keeps its
-    original code hash unless execution actually replaced its code. -/
+    original code hash unless execution actually replaced its code.
+
+    Storage is diffed slot by slot, which is right for every account that
+    keeps its identity but *not* for one destroyed and recreated within a
+    single transaction: that account's storage trie must be reset
+    wholesale, and slots this witness never resolved would survive the
+    diff. EIP-6780 (Cancun) confines `SELFDESTRUCT`'s deletion to accounts
+    created in the same transaction, whose storage trie is empty anyway,
+    so the case cannot arise on any fork this verifier targets; a
+    pre-Cancun block would need the destroyed set threaded through from
+    `Tx.execute`'s substate. -/
 def applyDiff (w : Witness) (pre : PreState) (post : AccountMap) :
     Except String ByteArray := do
   let addrs :=
