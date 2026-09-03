@@ -25,6 +25,8 @@ lake lint                           # Batteries runLinter over the EvmSemantics 
 .lake/build/bin/blockchaintests_engine <dir> # EEST blockchain_tests_engine (same chains via Engine-API newPayload; RLP tx decode + sender recovery)
 .lake/build/bin/rlptests <dir>      # ethereum/tests RLPTests (RLP codec conformance)
 .lake/build/bin/trietests <dir>     # ethereum/tests TrieTests (MPT root conformance)
+.lake/build/bin/witnesstrietests    # partial-trie vs full-trie differential test
+.lake/build/bin/stateless <witness> # stateless block verifier (openvm-eth witness -> block hash)
 ```
 
 - Cold build is ~10 min (compiles Mathlib); cached, ~30 s. Always `lake exe

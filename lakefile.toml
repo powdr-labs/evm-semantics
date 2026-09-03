@@ -138,3 +138,16 @@ root = "tests.EcrecoverBench"
 name = "mpt_smoke"
 root = "tests.MptSmoke"
 
+
+# The stateless block verifier: decodes an openvm-eth-style witness input,
+# verifies the pre-state against the parent header, executes the block and
+# checks the resulting post-state root and block hash.
+[[lean_exe]]
+name = "stateless"
+root = "Stateless"
+
+# Differential test of the partial (witness) trie against the full-trie
+# root builder — the two share no code, so agreeing on a root is evidence.
+[[lean_exe]]
+name = "witnesstrietests"
+root = "tests.WitnessTrieTest"
